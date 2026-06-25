@@ -1,9 +1,11 @@
--- Resume Tailor schema for Supabase.
+-- Resume 4D schema for Supabase.
 -- Run this in the Supabase SQL editor (or via the CLI) once per project.
 --
 -- It creates the per-user tables for content files and tailoring jobs and locks
 -- them down with Row Level Security so each user can only read and write their
 -- own rows. Email/password auth is enabled separately in the Auth settings.
+-- Per-user row caps are enforced with triggers so limits hold regardless of
+-- the client.
 
 -- Content pool: extracted text from the user's uploaded resume/content files.
 create table if not exists public.content_files (
@@ -47,3 +49,43 @@ create policy "jobs owner access" on public.jobs
   for all
   using (auth.uid() = user_id)
   with check (auth.uid() = user_id);
+
+-- Per-user row caps. These run with the inserting user's context and raise an
+-- exception (surfaced to the client as an error) when a limit would be exceeded.
+create or replace function public.enforce_content_files_limit()
+returns trigger
+language plpgsql
+as $$
+begin
+  if (select count(*) from public.content_files where user_id = new.user_id) >= 10 then
+    raise exception 'content file limit reached (max 10 per user)'
+      using errcode = 'check_violation';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists content_files_limit on public.content_files;
+create trigger content_files_limit
+  before insert on public.content_files
+  for each row
+  execute function public.enforce_content_files_limit();
+
+create or replace function public.enforce_jobs_limit()
+returns trigger
+language plpgsql
+as $$
+begin
+  if (select count(*) from public.jobs where user_id = new.user_id) >= 50 then
+    raise exception 'resume limit reached (max 50 per user)'
+      using errcode = 'check_violation';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists jobs_limit on public.jobs;
+create trigger jobs_limit
+  before insert on public.jobs
+  for each row
+  execute function public.enforce_jobs_limit();

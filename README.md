@@ -1,24 +1,41 @@
-# Resume Tailor
+# Resume 4D
 
-Resume Tailor is a full-stack MVP for creating targeted resume DOCX files from a saved personal content pool and a job posting.
+Resume 4D is a full-stack app for creating targeted resume DOCX files from a saved personal content pool and a job posting. It uses Claude to tailor source-backed content into a fixed one-page house style.
 
 ## Features
 
-- Email/password accounts via Supabase auth; all app routes are protected.
-- Upload one or more source resume/content files, persisted per user in Supabase.
+- Email/password accounts via Supabase auth, with a forgot/reset password flow.
+- First-run onboarding to build a personal content pool; manage it later in Settings.
+- Dedicated pages for the workflow: Create (new resume), Resumes (archive), and Settings.
 - Add a job posting by paste, URL, or file upload.
-- Use Claude to extract hard and soft keywords and tailor source-backed resume content into a fixed one-page house style.
-- Download the generated resume as a DOCX file.
-- Job history per user: revisit past results and re-download the stored DOCX without re-calling Claude.
+- Claude extracts hard and soft keywords and tailors content into a one-page DOCX.
+- Per-user history: revisit past results and re-download the stored DOCX without re-calling Claude.
+- Production guards: authenticated API, rate limiting, SSRF protection, and file/resume limits.
 
 ## Stack
 
-- Client: React, Vite, TailwindCSS, React Router.
-- Server: Node, Express.
-- Auth + database: Supabase (Postgres with Row Level Security).
-- File extraction: `pdf-parse`, `mammoth`.
-- AI: `@anthropic-ai/sdk`.
-- DOCX output: `docx`.
+- Client: React, Vite, TailwindCSS v4, React Router.
+- Server: Node, Express (helmet, express-rate-limit).
+- Auth + database: Supabase (Postgres with Row Level Security + per-user row caps).
+- File extraction: `pdf-parse`, `mammoth`. AI: `@anthropic-ai/sdk`. DOCX output: `docx`.
+
+## Pages / routes
+
+| Route | Description |
+| --- | --- |
+| `/login`, `/signup` | Authentication |
+| `/forgot-password`, `/reset-password` | Password recovery |
+| `/onboarding` | First-run content upload (shown only when no content exists) |
+| `/create` | Generate a tailored resume (default landing page) |
+| `/resumes`, `/resumes/:id` | Past resumes and detail/download |
+| `/settings` | Manage content pool and change password |
+
+## Limits
+
+- 8 MB per uploaded file.
+- 10 content files per user (enforced in DB trigger + server + client).
+- 50 saved resumes per user (enforced in DB trigger + server + client).
+- ~1 MB of job posting text per generation.
 
 ## Setup
 
@@ -28,16 +45,22 @@ cp .env.example .env
 cp client/.env.example client/.env
 ```
 
-Add your Claude API key to the root `.env` (used by the server):
+Add your Claude API key and server Supabase values to the root `.env`:
 
 ```bash
 ANTHROPIC_API_KEY=your_api_key_here
+PORT=3001
+# Used to verify the access token sent by the client on every API call:
+SUPABASE_URL=https://your-project.supabase.co
+SUPABASE_ANON_KEY=your_supabase_anon_key
+# Comma-separated list of allowed browser origins (CORS). Set in production:
+CLIENT_ORIGIN=http://localhost:5173
 ```
 
 ### Supabase
 
 1. Create a Supabase project and enable Email auth (Authentication -> Providers -> Email). For instant dev logins, turn off "Confirm email"; otherwise the signup screen shows a "check your email" state.
-2. In the SQL editor, run [`supabase/schema.sql`](supabase/schema.sql) to create the `content_files` and `jobs` tables and their Row Level Security policies.
+2. In the SQL editor, run [`supabase/schema.sql`](supabase/schema.sql) to create the `content_files` and `jobs` tables, their RLS policies, and the per-user row-cap triggers.
 3. Copy the project URL and anon key (Project Settings -> API) into `client/.env`:
 
 ```bash
@@ -45,7 +68,14 @@ VITE_SUPABASE_URL=https://your-project.supabase.co
 VITE_SUPABASE_ANON_KEY=your_supabase_anon_key
 ```
 
-The anon key is public by design; access is restricted by RLS so users only read and write their own rows.
+The anon key is public by design; access is restricted by RLS so users only read and write their own rows. The server uses the same URL/anon key to validate each request's access token.
+
+4. Add the password reset redirect URL to Supabase (Authentication -> URL Configuration -> Redirect URLs):
+
+```
+http://localhost:5173/reset-password
+https://your-production-domain/reset-password
+```
 
 ## Development
 
@@ -62,19 +92,11 @@ npm run build
 npm start
 ```
 
-## Manual test path (auth + persistence)
+Set `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `CLIENT_ORIGIN` in the server environment, and serve the built client (`client/dist`) from your host/CDN with `VITE_API_BASE_URL` pointing at the API origin if it differs.
 
-1. Visit `http://localhost:5173/` while logged out; you are redirected to `/login`.
-2. Go to `/signup`, create an account, and (if email confirmation is on) confirm via email, then sign in.
-3. Upload content files; they appear in the list and are saved to Supabase.
-4. Generate a resume from a job posting; it is added to History and shown in Result with a working Download DOCX button.
-5. Refresh the page (and re-login if needed): content files and history are restored from Supabase.
-6. Open a past job from History and re-download its DOCX without re-calling Claude.
-7. Click Sign out; you are returned to `/login`, and visiting `/` again redirects to `/login`.
-
-## MVP Notes
+## Notes
 
 - Raw files are not stored; only extracted text is persisted.
-- `docx_base64` is stored per job for instant re-download (heavier rows, acceptable for the MVP).
-- Existing browser `localStorage` data from earlier versions is not migrated.
+- `docx_base64` is stored per job for instant re-download.
 - DOCX output uses a fixed one-page house style; Claude chooses which sections to include based on your content and the posting.
+- `/api/fetch-url` blocks private/loopback hosts and does not follow redirects, to prevent SSRF.

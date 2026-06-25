@@ -1,7 +1,7 @@
 {
-  "name": "resume-tailor",
+  "name": "resume-4d",
   "version": "1.0.0",
-  "description": "Resume Tailor full-stack MVP",
+  "description": "Resume 4D full-stack app",
   "private": true,
   "workspaces": [
     "client",

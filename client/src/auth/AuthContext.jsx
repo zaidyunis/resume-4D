@@ -39,6 +39,11 @@ export function AuthProvider({ children }) {
       signIn: (email, password) =>
         supabase.auth.signInWithPassword({ email, password }),
       signOut: () => supabase.auth.signOut(),
+      resetPassword: (email) =>
+        supabase.auth.resetPasswordForEmail(email, {
+          redirectTo: `${window.location.origin}/reset-password`,
+        }),
+      updatePassword: (password) => supabase.auth.updateUser({ password }),
     }),
     [session, loading],
   );

@@ -1,6 +1,12 @@
-import "dotenv/config";
+import dotenv from "dotenv";
+import path from "path";
+import { fileURLToPath } from "url";
+
+import dns from "node:dns/promises";
+import net from "node:net";
 
 import Anthropic from "@anthropic-ai/sdk";
+import { createClient } from "@supabase/supabase-js";
 import * as cheerio from "cheerio";
 import cors from "cors";
 import {
@@ -14,22 +20,129 @@ import {
   TextRun,
 } from "docx";
 import express from "express";
+import rateLimit from "express-rate-limit";
+import helmet from "helmet";
 import mammoth from "mammoth";
 import multer from "multer";
 import { PDFParse } from "pdf-parse";
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.resolve(__dirname, "../.env") });
+
+// Production limits. Mirrors client/src/lib/limits.js and the DB triggers.
+const MAX_FILE_BYTES = 8 * 1024 * 1024; // 8 MB per file
+const MAX_FILES = 10;
+const MAX_JOB_TEXT_CHARS = 1_000_000; // ~1 MB of job posting text
+
 const app = express();
+app.set("trust proxy", 1);
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 12 * 1024 * 1024,
-    files: 12,
+    fileSize: MAX_FILE_BYTES,
+    files: MAX_FILES,
   },
 });
 
 const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
+
+// Server-side Supabase client used only to validate access tokens.
+const supabaseUrl = process.env.SUPABASE_URL;
+const supabaseAnonKey = process.env.SUPABASE_ANON_KEY;
+const supabase =
+  supabaseUrl && supabaseAnonKey
+    ? createClient(supabaseUrl, supabaseAnonKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      })
+    : null;
+
+if (!supabase) {
+  console.warn(
+    "SUPABASE_URL / SUPABASE_ANON_KEY are not set. API auth will reject all requests until they are configured.",
+  );
+}
+
+// Verifies the Supabase access token sent by the client and attaches the user.
+async function requireAuth(req, res, next) {
+  try {
+    if (!supabase) {
+      return res
+        .status(503)
+        .json({ error: "Server auth is not configured. Set SUPABASE_URL and SUPABASE_ANON_KEY." });
+    }
+    const header = req.headers.authorization || "";
+    const token = header.startsWith("Bearer ") ? header.slice(7) : null;
+    if (!token) {
+      return res.status(401).json({ error: "Authentication required." });
+    }
+    const {
+      data: { user },
+      error,
+    } = await supabase.auth.getUser(token);
+    if (error || !user) {
+      return res.status(401).json({ error: "Invalid or expired session." });
+    }
+    req.user = user;
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 200,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const generateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many resume generations. Try again later." },
+});
+
+// Blocks Server-Side Request Forgery: only public HTTP(S) hosts are allowed.
+function isBlockedIp(ip) {
+  if (net.isIP(ip) === 0) return false;
+  const v = ip.toLowerCase();
+  if (v === "127.0.0.1" || v === "::1" || v.startsWith("::ffff:127.")) return true;
+  if (v.startsWith("10.") || v.startsWith("192.168.")) return true;
+  if (v.startsWith("169.254.") || v.startsWith("fe80:")) return true; // link-local
+  if (v.startsWith("fc") || v.startsWith("fd")) return true; // unique local IPv6
+  const m = v.match(/^172\.(\d+)\./);
+  if (m && Number(m[1]) >= 16 && Number(m[1]) <= 31) return true;
+  if (v === "0.0.0.0") return true;
+  return false;
+}
+
+async function assertSafeUrl(parsed) {
+  const host = parsed.hostname.toLowerCase();
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    throw httpError(400, "That host is not allowed.");
+  }
+  let addresses = [];
+  if (net.isIP(host) !== 0) {
+    addresses = [host];
+  } else {
+    const records = await dns.lookup(host, { all: true });
+    addresses = records.map((record) => record.address);
+  }
+  if (!addresses.length || addresses.some(isBlockedIp)) {
+    throw httpError(400, "That host is not allowed.");
+  }
+}
+
+function httpError(status, message) {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+}
 
 // Fixed house style derived from assets/Resume Template.docx. All values are in
 // twips (1 inch = 1440) or half-points for run sizes, matching the DOCX format.
@@ -73,42 +186,62 @@ const ONE_PAGE = (() => {
   };
 })();
 
-app.use(cors());
-app.use(express.json({ limit: "8mb" }));
+const allowedOrigin = process.env.CLIENT_ORIGIN;
+app.use(
+  cors(
+    allowedOrigin
+      ? { origin: allowedOrigin.split(",").map((value) => value.trim()) }
+      : undefined,
+  ),
+);
+app.use(helmet());
+app.use(express.json({ limit: "2mb" }));
+app.use("/api/", apiLimiter);
 
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true });
 });
 
-app.post("/api/extract", upload.array("files"), async (req, res, next) => {
-  try {
-    if (!req.files?.length) {
-      return res.status(400).json({ error: "Upload at least one file." });
-    }
+app.post("/api/extract", requireAuth, (req, res, next) => {
+  upload.array("files")(req, res, async (err) => {
+    if (err) return next(err);
+    try {
+      if (!req.files?.length) {
+        return res.status(400).json({ error: "Upload at least one file." });
+      }
 
-    const files = await Promise.all(req.files.map(extractUploadedFile));
-    res.json({ files });
-  } catch (error) {
-    next(error);
-  }
+      const files = await Promise.all(req.files.map(extractUploadedFile));
+      res.json({ files });
+    } catch (error) {
+      next(error);
+    }
+  });
 });
 
-app.post("/api/fetch-url", async (req, res, next) => {
+app.post("/api/fetch-url", requireAuth, async (req, res, next) => {
   try {
     const { url } = req.body;
-    if (!url) {
+    if (!url || typeof url !== "string") {
       return res.status(400).json({ error: "URL is required." });
     }
 
-    const parsed = new URL(url);
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return res.status(400).json({ error: "Enter a valid URL." });
+    }
     if (!["http:", "https:"].includes(parsed.protocol)) {
       return res.status(400).json({ error: "Only HTTP and HTTPS URLs are supported." });
     }
 
+    await assertSafeUrl(parsed);
+
     const response = await fetch(parsed, {
+      redirect: "error",
       headers: {
         "User-Agent":
-          "Mozilla/5.0 (compatible; ResumeTailor/1.0; +https://localhost)",
+          "Mozilla/5.0 (compatible; Resume4D/1.0; +https://localhost)",
       },
     });
 
@@ -131,7 +264,7 @@ app.post("/api/fetch-url", async (req, res, next) => {
   }
 });
 
-app.post("/api/generate", async (req, res, next) => {
+app.post("/api/generate", requireAuth, generateLimiter, async (req, res, next) => {
   try {
     const { contentFiles, jobPosting } = req.body;
     if (!process.env.ANTHROPIC_API_KEY) {
@@ -144,8 +277,16 @@ app.post("/api/generate", async (req, res, next) => {
       return res.status(400).json({ error: "Profile content files are required." });
     }
 
-    if (!jobPosting?.trim()) {
+    if (contentFiles.length > MAX_FILES) {
+      return res.status(400).json({ error: `At most ${MAX_FILES} content files are allowed.` });
+    }
+
+    if (typeof jobPosting !== "string" || !jobPosting.trim()) {
       return res.status(400).json({ error: "A job posting is required." });
+    }
+
+    if (jobPosting.length > MAX_JOB_TEXT_CHARS) {
+      return res.status(400).json({ error: "The job posting is too long." });
     }
 
     const claudeResult = await generateTailoredResume({ contentFiles, jobPosting });
@@ -169,6 +310,17 @@ app.post("/api/generate", async (req, res, next) => {
 
 app.use((error, _req, res, _next) => {
   console.error(error);
+
+  if (error instanceof multer.MulterError) {
+    const message =
+      error.code === "LIMIT_FILE_SIZE"
+        ? `Each file must be ${MAX_FILE_BYTES / (1024 * 1024)} MB or smaller.`
+        : error.code === "LIMIT_FILE_COUNT"
+          ? `Upload at most ${MAX_FILES} files at a time.`
+          : "Upload failed. Check your files and try again.";
+    return res.status(413).json({ error: message });
+  }
+
   const status = error.status || 500;
   res.status(status).json({
     error:
@@ -182,32 +334,39 @@ async function extractUploadedFile(file) {
   const extension = file.originalname.split(".").pop()?.toLowerCase();
   let text = "";
 
-  if (file.mimetype === "application/pdf" || extension === "pdf") {
-    const parser = new PDFParse({ data: file.buffer });
-    try {
-      const parsed = await parser.getText();
-      text = parsed.text;
-    } finally {
-      await parser.destroy();
+  try {
+    if (file.mimetype === "application/pdf" || extension === "pdf") {
+      const parser = new PDFParse({ data: file.buffer });
+      try {
+        const parsed = await parser.getText();
+        text = parsed.text;
+      } finally {
+        await parser.destroy();
+      }
+    } else if (
+      file.mimetype ===
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
+      extension === "docx"
+    ) {
+      const parsed = await mammoth.extractRawText({ buffer: file.buffer });
+      text = parsed.value;
+    } else if (
+      file.mimetype?.startsWith("text/") ||
+      ["txt", "md", "markdown"].includes(extension)
+    ) {
+      text = file.buffer.toString("utf8");
+    } else {
+      const error = new Error(
+        `${file.originalname} is not supported. Upload PDF, DOCX, TXT, or Markdown files.`,
+      );
+      error.status = 400;
+      throw error;
     }
-  } else if (
-    file.mimetype ===
-      "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
-    extension === "docx"
-  ) {
-    const parsed = await mammoth.extractRawText({ buffer: file.buffer });
-    text = parsed.value;
-  } else if (
-    file.mimetype?.startsWith("text/") ||
-    ["txt", "md", "markdown"].includes(extension)
-  ) {
-    text = file.buffer.toString("utf8");
-  } else {
-    const error = new Error(
-      `${file.originalname} is not supported. Upload PDF, DOCX, TXT, or Markdown files.`,
-    );
-    error.status = 400;
-    throw error;
+  } catch (error) {
+    if (error.status) throw error;
+    const wrapped = new Error(`Could not read ${file.originalname}. Try another file format.`);
+    wrapped.status = 400;
+    throw wrapped;
   }
 
   return {
@@ -759,5 +918,5 @@ export async function buildResumeDocx(resume) {
 
 const port = process.env.PORT || 3001;
 app.listen(port, () => {
-  console.log(`Resume Tailor API listening on http://localhost:${port}`);
+  console.log(`Resume 4D API listening on http://localhost:${port}`);
 });
