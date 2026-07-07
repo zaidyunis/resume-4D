@@ -50,7 +50,7 @@ export async function listJobs() {
     await supabase
       .from("jobs")
       .select(
-        "id, title, job_posting, hard_keywords, soft_keywords, preview_text, docx_base64, created_at",
+        "id, title, job_posting, hard_keywords, soft_keywords, job_summary, tailoring_notes, preview_text, docx_base64, created_at",
       )
       .order("created_at", { ascending: false }),
   );
@@ -63,6 +63,8 @@ export async function addJob(job) {
       job_posting: job.jobPosting ?? null,
       hard_keywords: job.hardKeywords ?? [],
       soft_keywords: job.softKeywords ?? [],
+      job_summary: job.jobSummary ?? null,
+      tailoring_notes: job.tailoringNotes ?? [],
       preview_text: job.previewText ?? null,
       docx_base64: job.docxBase64 ?? null,
     },
@@ -72,7 +74,7 @@ export async function addJob(job) {
       .from("jobs")
       .insert(rows)
       .select(
-        "id, title, job_posting, hard_keywords, soft_keywords, preview_text, docx_base64, created_at",
+        "id, title, job_posting, hard_keywords, soft_keywords, job_summary, tailoring_notes, preview_text, docx_base64, created_at",
       ),
   );
   return data?.[0] ?? null;

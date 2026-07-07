@@ -26,10 +26,18 @@ create table if not exists public.jobs (
   job_posting text,
   hard_keywords jsonb not null default '[]'::jsonb,
   soft_keywords jsonb not null default '[]'::jsonb,
+  job_summary text,
+  tailoring_notes jsonb not null default '[]'::jsonb,
   preview_text text,
   docx_base64 text,
   created_at timestamptz not null default now()
 );
+
+-- If the jobs table already exists from an earlier version, add the newer
+-- columns in place (run once). Safe to re-run.
+alter table public.jobs add column if not exists job_summary text;
+alter table public.jobs
+  add column if not exists tailoring_notes jsonb not null default '[]'::jsonb;
 
 create index if not exists content_files_user_id_idx on public.content_files (user_id, created_at);
 create index if not exists jobs_user_id_idx on public.jobs (user_id, created_at desc);

@@ -264,6 +264,8 @@ app.post("/api/generate", requireAuth, generateLimiter, async (req, res, next) =
     res.json({
       hardKeywords: normalized.hardKeywords,
       softKeywords: normalized.softKeywords,
+      jobSummary: normalized.jobSummary,
+      tailoringNotes: normalized.tailoringNotes,
       previewText: normalized.previewText,
       filename: "tailored-resume.docx",
       docxBase64: docxBuffer.toString("base64"),
@@ -386,6 +388,8 @@ Return a single JSON object with EXACTLY this shape:
 {
   "hardKeywords": ["..."],
   "softKeywords": ["..."],
+  "jobSummary": "2-3 sentence plain-language summary of the job posting: the role, its core responsibilities, and the must-have skills or qualifications",
+  "tailoringNotes": ["Concise note about something you included, emphasized, or reordered specifically because of this job posting", "..."],
   "resume": {
     "name": "Candidate full name (from the content pool)",
     "contact": "Single line such as: City, ST | (555) 555-5555 | email@example.com (include only parts present in the content pool, joined by ' | ')",
@@ -419,17 +423,21 @@ Return a single JSON object with EXACTLY this shape:
 
 WHAT TO DO:
 - Extract hardKeywords (tools, technologies, methods, certifications, domain nouns) and softKeywords (collaboration, leadership, communication, ownership traits) from the job posting.
+- Write jobSummary as a concise, factual 2-3 sentence overview of the job posting (the role, its main responsibilities, and the key required skills or qualifications). Summarize only what the posting actually says.
+- Write tailoringNotes as a short list of the specific choices you made to tailor this resume to THIS posting: content you emphasized, reordered, or surfaced because the posting valued it. Each note should be one concise line that names the concrete choice and why (e.g. "Led with the React and TypeScript project because the posting centers on frontend engineering"). Only list tailoring that you actually did; do not invent choices or claim to have added anything not present in the candidate's content pool.
 - Choose, name, and order the sections to best fit THIS candidate and THIS job. For example, if the candidate has many projects but little leadership, include a "PROJECTS" section instead of "LEADERSHIP". Add or omit sections freely. Common choices: EDUCATION, EXPERIENCE, PROJECTS, LEADERSHIP, SKILLS.
 - Use "layout": "entries" for sections built from organizations/roles/projects (education, experience, projects, leadership). Each entry uses organization + optional location/title/group/dateRange/summary + bullets.
 - Use "layout": "list" for compact label/value sections (skills, activities, interests, languages).
 - Reframe and reorder the candidate's real content so the most relevant, keyword-aligned material comes first.
 - Naturally weave the posting's keywords into the candidate's own voice. Do NOT copy phrases or sentences verbatim from the job posting; paraphrase so the writing reads naturally while still surfacing the keywords.
 - Write bullets in an achievement-oriented style (action -> what you did -> result) ONLY when the source supports the result; otherwise describe the real work without inventing outcomes.
+- Use your best judgment on bullet length and count. Prefer 2-3 shorter, single-line bullets over one long bullet that wraps to two lines when they convey distinct points; splitting a dense bullet into focused single-line bullets often reads better and fills the same space. Do not pack several unrelated ideas into one wrapping bullet.
+- Use your best judgment on how many experiences to include. Prefer 3-4 meaningful, well-detailed experiences over 5-7 thin ones when the candidate's material supports that depth; include more only when each entry stays substantive. This is a preference, not a rule.
 
 FILL ONE FULL PAGE:
 - Aim for roughly ${onePage.targetBullets} bullet points total across all sections (about ${onePage.targetBulletsRange.min}-${onePage.targetBulletsRange.max}), typically 3-5 bullets per role.
 - Include all of the candidate's relevant roles, projects, leadership, and skills that fit on one page; do not leave large empty space in the lower half of the page.
-- Write each bullet long enough to span nearly the full width of its line(s): aim for about ${onePage.charsPerLine} characters on a single-line bullet (at least ${onePage.minBulletChars}), and roughly fill the second line when a bullet wraps. Never exceed two lines. Avoid short bullets that leave large empty space at the end of a line, since that makes the resume look unfinished.
+- Write each bullet long enough to span nearly the full width of its line(s): aim for about ${onePage.charsPerLine} characters on a single-line bullet (at least ${onePage.minBulletChars}). Prefer bullets that fill a single line rather than wrapping; when a bullet does wrap, roughly fill the second line. Never exceed two lines. Avoid short bullets that leave large empty space at the end of a line, since that makes the resume look unfinished.
 - Prioritize the most relevant, keyword-aligned content first, but keep including real supporting content until the page is full.
 - It is better to fill the page than to under-fill it; a slight overflow is acceptable and the app will trim if needed.
 - Do NOT pad with invented or embellished content to fill space. If the candidate genuinely lacks enough real material, a shorter resume is acceptable.
@@ -565,6 +573,8 @@ export function normalizeClaudeResult(result) {
   const normalized = {
     hardKeywords: normalizeKeywords(result.hardKeywords),
     softKeywords: normalizeKeywords(result.softKeywords),
+    jobSummary: sanitizeProse(result.jobSummary),
+    tailoringNotes: normalizeNotes(result.tailoringNotes),
     resume: {
       name: cleanString(resume.name) || "Your Name",
       contact: cleanString(resume.contact),
@@ -582,6 +592,14 @@ function normalizeKeywords(keywords) {
     .map((keyword) => cleanString(keyword))
     .filter(Boolean)
     .slice(0, 30);
+}
+
+function normalizeNotes(notes) {
+  if (!Array.isArray(notes)) return [];
+  return notes
+    .map((note) => sanitizeProse(note))
+    .filter(Boolean)
+    .slice(0, 20);
 }
 
 function buildPreviewText(resume) {

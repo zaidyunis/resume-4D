@@ -45,10 +45,15 @@ function ResumeDetailPage() {
   }
 
   const filename = `${job.title.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}.docx`;
+  const tailoringNotes = Array.isArray(job.tailoring_notes) ? job.tailoring_notes : [];
 
   async function handleDelete() {
     await removeResume(job.id);
     navigate("/resumes", { replace: true });
+  }
+
+  function handleDownload() {
+    downloadBase64Docx(job.docx_base64, filename);
   }
 
   return (
@@ -65,29 +70,44 @@ function ResumeDetailPage() {
             {new Date(job.created_at).toLocaleString()}
           </p>
         </div>
-        <button
-          className="label-mono shrink-0 text-neutral-500 underline underline-offset-4 hover:text-red-600"
-          type="button"
-          onClick={handleDelete}
-        >
-          Delete
-        </button>
+        <div className="flex shrink-0 flex-col items-end gap-3">
+          {job.docx_base64 ? (
+            <button className="btn-primary" type="button" onClick={handleDownload}>
+              Download DOCX
+            </button>
+          ) : null}
+          <button
+            className="label-mono text-neutral-500 underline underline-offset-4 hover:text-red-600"
+            type="button"
+            onClick={handleDelete}
+          >
+            Delete
+          </button>
+        </div>
       </div>
+
+      {job.job_summary ? (
+        <div className="flex flex-col gap-2">
+          <span className="label-mono">Job summary</span>
+          <p className="text-sm leading-6 text-neutral-700">{job.job_summary}</p>
+        </div>
+      ) : null}
+
+      {tailoringNotes.length ? (
+        <div className="flex flex-col gap-2">
+          <span className="label-mono">Tailored to this job</span>
+          <ul className="flex list-disc flex-col gap-1.5 pl-5 text-sm leading-6 text-neutral-700">
+            {tailoringNotes.map((note, index) => (
+              <li key={index}>{note}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
 
       <div className="flex flex-col gap-4">
         <KeywordRow label="Hard keywords" keywords={job.hard_keywords} />
         <KeywordRow label="Soft keywords" keywords={job.soft_keywords} />
       </div>
-
-      {job.docx_base64 ? (
-        <button
-          className="btn-primary self-start"
-          type="button"
-          onClick={() => downloadBase64Docx(job.docx_base64, filename)}
-        >
-          Download DOCX
-        </button>
-      ) : null}
 
       <div className="border border-neutral-200 p-4">
         <p className="label-mono mb-3">
@@ -97,6 +117,12 @@ function ResumeDetailPage() {
           {job.preview_text}
         </pre>
       </div>
+
+      {job.docx_base64 ? (
+        <button className="btn-outline self-start" type="button" onClick={handleDownload}>
+          Download DOCX
+        </button>
+      ) : null}
     </div>
   );
 }

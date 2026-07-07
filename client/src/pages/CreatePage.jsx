@@ -118,6 +118,8 @@ function CreatePage() {
         jobPosting: postingText,
         hardKeywords: data.hardKeywords,
         softKeywords: data.softKeywords,
+        jobSummary: data.jobSummary,
+        tailoringNotes: data.tailoringNotes,
         previewText: data.previewText,
         docxBase64: data.docxBase64,
       });
