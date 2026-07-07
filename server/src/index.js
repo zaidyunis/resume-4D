@@ -9,22 +9,15 @@ import Anthropic from "@anthropic-ai/sdk";
 import { createClient } from "@supabase/supabase-js";
 import * as cheerio from "cheerio";
 import cors from "cors";
-import {
-  AlignmentType,
-  BorderStyle,
-  Document,
-  LevelFormat,
-  Packer,
-  Paragraph,
-  TabStopType,
-  TextRun,
-} from "docx";
 import express from "express";
 import rateLimit from "express-rate-limit";
 import helmet from "helmet";
 import mammoth from "mammoth";
 import multer from "multer";
 import { PDFParse } from "pdf-parse";
+
+import { computeOnePage, loadDefaultStyleProfile } from "./docxStyle.js";
+import { buildResumeDocx, fitToOnePage } from "./resumeDocx.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, "../.env") });
@@ -144,47 +137,17 @@ function httpError(status, message) {
   return error;
 }
 
-// Fixed house style derived from assets/Resume Template.docx. All values are in
-// twips (1 inch = 1440) or half-points for run sizes, matching the DOCX format.
-const STYLE = {
-  font: "Times New Roman",
-  bodyHalfPt: 24, // 12pt
-  nameHalfPt: 48, // 24pt
-  headingHalfPt: 24, // 12pt bold
-  page: { width: 12240, height: 15840 },
-  margins: { top: 720, right: 1080, bottom: 270, left: 1080 },
-  rightTab: 10080, // page width minus left/right margins
-  bullet: "\u2022",
-  bulletIndent: { left: 360, hanging: 360 },
-};
+let defaultStylePromise = null;
 
-// Rough one-page capacity used to budget content toward a full page and trim
-// only on genuine overflow. The goal is to FILL the page, not stay well under.
-const ONE_PAGE = (() => {
-  const usableHeight = STYLE.page.height - STYLE.margins.top - STYLE.margins.bottom;
-  const usableWidth = STYLE.page.width - STYLE.margins.left - STYLE.margins.right;
-  const lineHeight = STYLE.bodyHalfPt * 10 * 1.15; // half-pt -> twips is *10, plus leading
-  const maxLines = Math.floor(usableHeight / lineHeight);
-  const charsPerLine = Math.floor(usableWidth / (STYLE.bodyHalfPt * 10 * 0.5));
-  // Capacity-based bullet target so the resume aims to fill the page.
-  const targetBullets = Math.round((maxLines - 16) / 1.25);
-  const targetBulletsRange = {
-    min: Math.max(8, targetBullets - 4),
-    max: targetBullets + 6,
-  };
-  // Allow a small overflow before trimming, so we err toward a full page.
-  const fillUpperLines = Math.round(maxLines * 1.06);
-  // Bullets should span nearly the full line so the page does not look empty.
-  const minBulletChars = Math.round(charsPerLine * 0.85);
-  return {
-    maxLines,
-    charsPerLine,
-    minBulletChars,
-    targetBullets,
-    targetBulletsRange,
-    fillUpperLines,
-  };
-})();
+function getDefaultStyleBundle() {
+  if (!defaultStylePromise) {
+    defaultStylePromise = loadDefaultStyleProfile().then((style) => ({
+      style,
+      onePage: computeOnePage(style),
+    }));
+  }
+  return defaultStylePromise;
+}
 
 const allowedOrigin = process.env.CLIENT_ORIGIN;
 app.use(
@@ -289,12 +252,14 @@ app.post("/api/generate", requireAuth, generateLimiter, async (req, res, next) =
       return res.status(400).json({ error: "The job posting is too long." });
     }
 
-    const claudeResult = await generateTailoredResume({ contentFiles, jobPosting });
+    const { style, onePage } = await getDefaultStyleBundle();
+
+    const claudeResult = await generateTailoredResume({ contentFiles, jobPosting, onePage });
     const normalized = normalizeClaudeResult(claudeResult);
-    normalized.resume = fitToOnePage(normalized.resume);
+    normalized.resume = fitToOnePage(normalized.resume, onePage);
     normalized.previewText = buildPreviewText(normalized.resume);
 
-    const docxBuffer = await buildResumeDocx(normalized.resume);
+    const docxBuffer = await buildResumeDocx(normalized.resume, style);
 
     res.json({
       hardKeywords: normalized.hardKeywords,
@@ -392,7 +357,7 @@ function normalizeWhitespace(text = "") {
     .trim();
 }
 
-async function generateTailoredResume({ contentFiles, jobPosting }) {
+async function generateTailoredResume({ contentFiles, jobPosting, onePage }) {
   const contentPool = contentFiles
     .map((file, index) => `SOURCE FILE ${index + 1}: ${file.name}\n${file.text}`)
     .join("\n\n---\n\n");
@@ -402,8 +367,8 @@ async function generateTailoredResume({ contentFiles, jobPosting }) {
     max_tokens: 6000,
     temperature: 0.2,
     system: [
-      "You are Resume Tailor, an expert resume writer.",
-      "The application renders your JSON into a fixed, professional one-page Word format, so you control the CONTENT and STRUCTURE, not visual styling, fonts, or spacing.",
+      "You are Resume 4D, an expert resume writer.",
+      "The application renders your JSON into a one-page Word resume using the house template's visual styling (fonts, margins, sizes). You control CONTENT and STRUCTURE; section names and order are flexible and may consolidate for a one-page fit.",
       "Absolute rule: never invent, embellish, or assume. Use only facts explicitly present in the candidate's content pool. Do not fabricate employers, job titles, dates, locations, metrics, numbers, degrees, GPAs, awards, certifications, tools, or outcomes.",
       "You may reframe, condense, reorder, and re-emphasize the candidate's real material so that it naturally surfaces the job posting's keywords.",
       "You decide which sections exist, what they are named, and their order, based on what the candidate actually has and what the job values.",
@@ -460,9 +425,9 @@ WHAT TO DO:
 - Write bullets in an achievement-oriented style (action -> what you did -> result) ONLY when the source supports the result; otherwise describe the real work without inventing outcomes.
 
 FILL ONE FULL PAGE:
-- Produce a COMPLETE one-page resume that FILLS the page. Aim for roughly ${ONE_PAGE.targetBullets} bullet points total across all sections (about ${ONE_PAGE.targetBulletsRange.min}-${ONE_PAGE.targetBulletsRange.max}), typically 3-5 bullets per role.
+- Aim for roughly ${onePage.targetBullets} bullet points total across all sections (about ${onePage.targetBulletsRange.min}-${onePage.targetBulletsRange.max}), typically 3-5 bullets per role.
 - Include all of the candidate's relevant roles, projects, leadership, and skills that fit on one page; do not leave large empty space in the lower half of the page.
-- Write each bullet long enough to span nearly the full width of its line(s): aim for about ${ONE_PAGE.charsPerLine} characters on a single-line bullet (at least ${ONE_PAGE.minBulletChars}), and roughly fill the second line when a bullet wraps. Never exceed two lines. Avoid short bullets that leave large empty space at the end of a line, since that makes the resume look unfinished.
+- Write each bullet long enough to span nearly the full width of its line(s): aim for about ${onePage.charsPerLine} characters on a single-line bullet (at least ${onePage.minBulletChars}), and roughly fill the second line when a bullet wraps. Never exceed two lines. Avoid short bullets that leave large empty space at the end of a line, since that makes the resume look unfinished.
 - Prioritize the most relevant, keyword-aligned content first, but keep including real supporting content until the page is full.
 - It is better to fill the page than to under-fill it; a slight overflow is acceptable and the app will trim if needed.
 - Do NOT pad with invented or embellished content to fill space. If the candidate genuinely lacks enough real material, a shorter resume is acceptable.
@@ -653,267 +618,6 @@ function buildPreviewText(resume) {
   });
 
   return lines.join("\n").trim();
-}
-
-function estimateLines(resume) {
-  const charsPerLine = ONE_PAGE.charsPerLine;
-  let lines = 1.5; // name
-  if (resume.contact) lines += 1;
-  lines += 0.5;
-
-  resume.sections.forEach((section) => {
-    lines += 1.5; // heading + rule
-    if (section.layout === "list") {
-      section.items.forEach((item) => {
-        const len = `${item.label}: ${item.value}`.length;
-        lines += Math.max(1, Math.ceil(len / charsPerLine));
-      });
-    } else {
-      section.entries.forEach((entry) => {
-        if (entry.organization || entry.location) lines += 1;
-        if (entry.title || entry.group || entry.dateRange) lines += 1;
-        if (entry.summary) lines += Math.max(1, Math.ceil(entry.summary.length / charsPerLine));
-        entry.bullets.forEach((bullet) => {
-          lines += Math.max(1, Math.ceil(bullet.length / charsPerLine));
-        });
-        lines += 0.3;
-      });
-    }
-    lines += 0.3;
-  });
-
-  return lines;
-}
-
-function trimOneBullet(resume) {
-  // Remove the last bullet from the entry that currently has the most bullets.
-  let target = null;
-  let mostBullets = 1;
-  resume.sections.forEach((section) => {
-    section.entries.forEach((entry) => {
-      if (entry.bullets.length > mostBullets) {
-        mostBullets = entry.bullets.length;
-        target = entry;
-      }
-    });
-  });
-  if (!target) return false;
-  target.bullets.pop();
-  return true;
-}
-
-export function fitToOnePage(originalResume) {
-  const resume = {
-    name: originalResume.name,
-    contact: originalResume.contact,
-    sections: originalResume.sections.map((section) => ({
-      heading: section.heading,
-      layout: section.layout,
-      entries: (section.entries || []).map((entry) => ({
-        ...entry,
-        bullets: [...(entry.bullets || [])],
-      })),
-      items: [...(section.items || [])],
-    })),
-  };
-
-  let guard = 0;
-  while (estimateLines(resume) > ONE_PAGE.fillUpperLines && guard < 300) {
-    if (!trimOneBullet(resume)) break;
-    guard += 1;
-  }
-
-  return resume;
-}
-
-function headingParagraph(text) {
-  return new Paragraph({
-    spacing: { before: 160, after: 40 },
-    border: {
-      bottom: { style: BorderStyle.SINGLE, size: 4, space: 1, color: "000000" },
-    },
-    children: [
-      new TextRun({
-        text: text.toUpperCase(),
-        bold: true,
-        size: STYLE.headingHalfPt,
-        font: STYLE.font,
-      }),
-    ],
-  });
-}
-
-function rightTabParagraph(leftRuns, rightText, spacingBefore = 80) {
-  const children = [...leftRuns];
-  if (rightText) {
-    children.push(new TextRun({ text: `\t${rightText}`, size: STYLE.bodyHalfPt, font: STYLE.font }));
-  }
-  return new Paragraph({
-    tabStops: [{ type: TabStopType.RIGHT, position: STYLE.rightTab }],
-    spacing: { before: spacingBefore, after: 0 },
-    children,
-  });
-}
-
-function bodyParagraph(text, options = {}) {
-  return new Paragraph({
-    spacing: { before: 0, after: 0 },
-    children: [
-      new TextRun({ text, size: STYLE.bodyHalfPt, font: STYLE.font, ...options }),
-    ],
-  });
-}
-
-function bulletParagraph(text) {
-  return new Paragraph({
-    numbering: { reference: "resume-bullets", level: 0 },
-    spacing: { before: 0, after: 0 },
-    children: [new TextRun({ text, size: STYLE.bodyHalfPt, font: STYLE.font })],
-  });
-}
-
-function renderEntry(entry) {
-  const paragraphs = [];
-
-  if (entry.organization || entry.location) {
-    paragraphs.push(
-      rightTabParagraph(
-        [
-          new TextRun({
-            text: entry.organization,
-            bold: true,
-            size: STYLE.bodyHalfPt,
-            font: STYLE.font,
-          }),
-        ],
-        entry.location,
-      ),
-    );
-  }
-
-  const titleText = [entry.title, entry.group].filter(Boolean).join(", ");
-  if (titleText || entry.dateRange) {
-    paragraphs.push(
-      rightTabParagraph(
-        titleText
-          ? [
-              new TextRun({
-                text: titleText,
-                italics: true,
-                size: STYLE.bodyHalfPt,
-                font: STYLE.font,
-              }),
-            ]
-          : [],
-        entry.dateRange,
-        20,
-      ),
-    );
-  }
-
-  if (entry.summary) {
-    paragraphs.push(bodyParagraph(entry.summary));
-  }
-
-  entry.bullets.forEach((bullet) => paragraphs.push(bulletParagraph(bullet)));
-  return paragraphs;
-}
-
-function renderListItem(item) {
-  const children = [];
-  if (item.label) {
-    children.push(
-      new TextRun({
-        text: `${item.label}: `,
-        bold: true,
-        size: STYLE.bodyHalfPt,
-        font: STYLE.font,
-      }),
-    );
-  }
-  children.push(
-    new TextRun({ text: item.value, size: STYLE.bodyHalfPt, font: STYLE.font }),
-  );
-  return new Paragraph({ spacing: { before: 0, after: 0 }, children });
-}
-
-export async function buildResumeDocx(resume) {
-  const children = [
-    new Paragraph({
-      alignment: AlignmentType.CENTER,
-      spacing: { after: 0 },
-      children: [
-        new TextRun({ text: resume.name, size: STYLE.nameHalfPt, font: STYLE.font }),
-      ],
-    }),
-  ];
-
-  if (resume.contact) {
-    children.push(
-      new Paragraph({
-        alignment: AlignmentType.CENTER,
-        spacing: { after: 40 },
-        children: [
-          new TextRun({ text: resume.contact, size: STYLE.bodyHalfPt, font: STYLE.font }),
-        ],
-      }),
-    );
-  }
-
-  resume.sections.forEach((section) => {
-    children.push(headingParagraph(section.heading));
-    if (section.layout === "list") {
-      section.items.forEach((item) => children.push(renderListItem(item)));
-    } else {
-      section.entries.forEach((entry) => {
-        renderEntry(entry).forEach((paragraph) => children.push(paragraph));
-      });
-    }
-  });
-
-  const doc = new Document({
-    styles: {
-      default: {
-        document: { run: { font: STYLE.font, size: STYLE.bodyHalfPt } },
-      },
-    },
-    numbering: {
-      config: [
-        {
-          reference: "resume-bullets",
-          levels: [
-            {
-              level: 0,
-              format: LevelFormat.BULLET,
-              text: STYLE.bullet,
-              alignment: AlignmentType.LEFT,
-              style: {
-                paragraph: {
-                  indent: {
-                    left: STYLE.bulletIndent.left,
-                    hanging: STYLE.bulletIndent.hanging,
-                  },
-                },
-              },
-            },
-          ],
-        },
-      ],
-    },
-    sections: [
-      {
-        properties: {
-          page: {
-            size: { width: STYLE.page.width, height: STYLE.page.height },
-            margin: { ...STYLE.margins },
-          },
-        },
-        children,
-      },
-    ],
-  });
-
-  return Packer.toBuffer(doc);
 }
 
 const port = process.env.PORT || 3001;

@@ -1,6 +1,6 @@
 # Resume 4D
 
-Resume 4D is a full-stack app for creating targeted resume DOCX files from a saved personal content pool and a job posting. It uses Claude to tailor source-backed content into a fixed one-page house style.
+Resume 4D is a full-stack app for creating targeted resume DOCX files from a saved personal content pool and a job posting. It uses Claude to tailor source-backed content into a one-page resume styled from the house template.
 
 ## Features
 
@@ -9,6 +9,7 @@ Resume 4D is a full-stack app for creating targeted resume DOCX files from a sav
 - Dedicated pages for the workflow: Create (new resume), Resumes (archive), and Settings.
 - Add a job posting by paste, URL, or file upload.
 - Claude extracts hard and soft keywords and tailors content into a one-page DOCX.
+- House style (fonts, margins, sizes) is extracted at runtime from [`assets/Resume Templatev1.docx`](assets/Resume%20Templatev1.docx).
 - Per-user history: revisit past results and re-download the stored DOCX without re-calling Claude.
 - Production guards: authenticated API, rate limiting, SSRF protection, and file/resume limits.
 
@@ -17,7 +18,7 @@ Resume 4D is a full-stack app for creating targeted resume DOCX files from a sav
 - Client: React, Vite, TailwindCSS v4, React Router.
 - Server: Node, Express (helmet, express-rate-limit).
 - Auth + database: Supabase (Postgres with Row Level Security + per-user row caps).
-- File extraction: `pdf-parse`, `mammoth`. AI: `@anthropic-ai/sdk`. DOCX output: `docx`.
+- File extraction: `pdf-parse`, `mammoth`. AI: `@anthropic-ai/sdk`. DOCX output: `docx`, `jszip` (template style extraction).
 
 ## Pages / routes
 
@@ -98,5 +99,5 @@ Set `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `CLIENT_ORIGIN` in the server envir
 
 - Raw files are not stored; only extracted text is persisted.
 - `docx_base64` is stored per job for instant re-download.
-- DOCX output uses a fixed one-page house style; Claude chooses which sections to include based on your content and the posting.
+- DOCX output uses styles extracted from `assets/Resume Templatev1.docx` (fonts, margins, sizes). Claude chooses which sections to include and may consolidate for a one-page fit.
 - `/api/fetch-url` blocks private/loopback hosts and does not follow redirects, to prevent SSRF.
