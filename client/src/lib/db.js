@@ -5,6 +5,10 @@ function unwrap({ data, error }) {
   return data;
 }
 
+function stripNullBytes(value) {
+  return typeof value === "string" ? value.replace(/\u0000/g, "") : value;
+}
+
 export async function listContentFiles() {
   return unwrap(
     await supabase
@@ -18,7 +22,7 @@ export async function addContentFiles(files) {
   const rows = files.map((file) => ({
     name: file.name,
     type: file.type ?? null,
-    content: file.text ?? "",
+    content: stripNullBytes(file.text ?? ""),
   }));
   return unwrap(
     await supabase
